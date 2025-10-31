@@ -1,0 +1,1826 @@
+# ComfyUI Distributed Processing Architecture
+
+## Table of Contents
+1. [System Overview](#system-overview)
+2. [Current Architecture](#current-architecture)
+3. [Component Deep Dive](#component-deep-dive)
+4. [Communication Patterns](#communication-patterns)
+5. [Processing Modes](#processing-modes)
+6. [Coupling Analysis](#coupling-analysis)
+7. [Migration Strategy](#migration-strategy)
+8. [Decoupling Roadmap](#decoupling-roadmap)
+
+---
+
+## System Overview
+
+ComfyUI-Distributed enables parallel execution of image generation workflows across multiple GPU workers. The system divides computational work (image batches or tiles) among available workers and collects results back to the master node.
+
+### Key Features
+- **Multi-GPU Support**: Distribute work across local or remote GPU workers
+- **Two Distribution Modes**: 
+  - **Collector Mode**: Distributes image batches with seed offsets
+  - **Upscaler Mode**: Distributes tiles for high-resolution upscaling
+- **Automatic Worker Management**: Launch, monitor, and stop worker processes
+- **Flexible Deployment**: Supports local, remote, and cloud workers
+
+### High-Level Data Flow
+
+```
+???????????????????????????????????????????????????????????????????????
+?                         USER INTERACTION                             ?
+?                    (ComfyUI Web Interface)                           ?
+???????????????????????????????????????????????????????????????????????
+                               ?
+                               ?
+???????????????????????????????????????????????????????????????????????
+?                     DISTRIBUTED EXTENSION                            ?
+?                        (web/main.js)                                 ?
+?  ? Intercepts workflow execution                                     ?
+?  ? Detects distributed nodes                                         ?
+?  ? Orchestrates parallel execution                                   ?
+???????????????????????????????????????????????????????????????????????
+                   ?                            ?
+                   ?                            ?
+        ????????????????????         ????????????????????
+        ?  MASTER SERVER   ?         ?  WORKER SERVERS  ?
+        ?  (distributed.py)???????????  (ComfyUI)       ?
+        ?  ? API Endpoints ?  HTTP   ?  ? Process Tasks ?
+        ?  ? Job Mgmt      ?  REST   ?  ? Return Results?
+        ?  ? Worker Coord  ?         ?                  ?
+        ????????????????????         ????????????????????
+```
+
+---
+
+## Current Architecture
+
+### Component Diagram
+
+```
+?????????????????????????????????????????????????????????????????????????
+?                           BROWSER (UI Layer)                           ?
+?                                                                        ?
+?  ????????????????????????????????????????????????????????????????    ?
+?  ?              Distributed Extension (main.js)                  ?    ?
+?  ?  ??????????????????????????????????????????????????????????  ?    ?
+?  ?  ?  ? setupInterceptor()                                   ?  ?    ?
+?  ?  ?    - Hooks into api.queuePrompt()                       ?  ?    ?
+?  ?  ?    - Detects DistributedCollector/Upscaler nodes        ?  ?    ?
+?  ?  ?                                                          ?  ?    ?
+?  ?  ?  ? executeParallelDistributed()                         ?  ?    ?
+?  ?  ?    - Performs pre-flight worker checks                  ?  ?    ?
+?  ?  ?    - Generates unique job IDs                           ?  ?    ?
+?  ?  ?    - Prepares separate workflow for each worker         ?  ?    ?
+?  ?  ?    - Handles image transfer for remote workers          ?  ?    ?
+?  ?  ?    - Dispatches jobs in parallel                        ?  ?    ?
+?  ?  ?                                                          ?  ?    ?
+?  ?  ?  ? prepareApiPromptForParticipant()                     ?  ?    ?
+?  ?  ?    - Clones workflow per participant                    ?  ?    ?
+?  ?  ?    - Prunes downstream nodes for workers                ?  ?    ?
+?  ?  ?    - Injects distributed metadata                       ?  ?    ?
+?  ?  ?    - Handles platform path conversion                   ?  ?    ?
+?  ?  ??????????????????????????????????????????????????????????  ?    ?
+?  ?                                                                ?    ?
+?  ?  ??????????????????????????????????????????????????????????  ?    ?
+?  ?  ?         Worker Utilities (workerUtils.js)              ?  ?    ?
+?  ?  ?  ? findImageReferences()                               ?  ?    ?
+?  ?  ?  ? pruneWorkflowForWorker()                            ?  ?    ?
+?  ?  ?  ? loadImagesForWorker()                               ?  ?    ?
+?  ?  ?  ? uploadImagesToWorker()                              ?  ?    ?
+?  ?  ??????????????????????????????????????????????????????????  ?    ?
+?  ????????????????????????????????????????????????????????????????    ?
+?                                  ?                                     ?
+?                                  ? HTTP/REST API Calls                ?
+??????????????????????????????????????????????????????????????????????????
+                                   ?
+                                   ?
+?????????????????????????????????????????????????????????????????????????
+?                        SERVER LAYER (Python)                           ?
+?                                                                        ?
+?  ????????????????????????????????????????????????????????????????    ?
+?  ?           Master Server (distributed.py)                      ?    ?
+?  ?                                                                ?    ?
+?  ?  API Endpoints:                                                ?    ?
+?  ?  ? /distributed/prepare_job          - Initialize job queue   ?    ?
+?  ?  ? /distributed/job_complete         - Collect results        ?    ?
+?  ?  ? /distributed/config               - Get/update config      ?    ?
+?  ?  ? /distributed/launch_worker        - Start worker process   ?    ?
+?  ?  ? /distributed/stop_worker          - Stop worker process    ?    ?
+?  ?  ? /distributed/load_image           - Transfer images        ?    ?
+?  ?  ? /distributed/clear_memory         - GPU memory management  ?    ?
+?  ?                                                                ?    ?
+?  ?  Classes:                                                      ?    ?
+?  ?  ? WorkerProcessManager - Manages local worker processes      ?    ?
+?  ?  ? DistributedCollectorNode - Collects results from workers   ?    ?
+?  ?  ? DistributedSeed - Distributes seed offsets                 ?    ?
+?  ?  ? ImageBatchDivider - Splits batches                         ?    ?
+?  ????????????????????????????????????????????????????????????????    ?
+?                                                                        ?
+?  ????????????????????????????????????????????????????????????????    ?
+?  ?       Upscaler (distributed_upscale.py)                       ?    ?
+?  ?                                                                ?    ?
+?  ?  ? UltimateSDUpscaleDistributed                               ?    ?
+?  ?    - Tile-based distributed upscaling                         ?    ?
+?  ?    - Three processing modes:                                  ?    ?
+?  ?      1. Single GPU (no workers)                               ?    ?
+?  ?      2. Static (pre-assigned tiles)                           ?    ?
+?  ?      3. Dynamic (work-stealing queue)                         ?    ?
+?  ?                                                                ?    ?
+?  ?  API Endpoints:                                                ?    ?
+?  ?  ? /distributed/submit_tiles         - Worker submits tiles   ?    ?
+?  ?  ? /distributed/request_image        - Worker requests task   ?    ?
+?  ?  ? /distributed/heartbeat            - Worker heartbeat       ?    ?
+?  ?  ? /distributed/submit_image         - Dynamic mode results   ?    ?
+?  ????????????????????????????????????????????????????????????????    ?
+?                                                                        ?
+?  ????????????????????????????????????????????????????????????????    ?
+?  ?       Job Management (utils/usdu_management.py)               ?    ?
+?  ?  ? init_dynamic_job()     - Initialize image-level queue      ?    ?
+?  ?  ? init_static_job_batched() - Initialize tile-level queue    ?    ?
+?  ?  ? _check_and_requeue_timed_out_workers()                     ?    ?
+?  ?  ? clone_conditioning()   - ControlNet-safe cloning           ?    ?
+?  ????????????????????????????????????????????????????????????????    ?
+?????????????????????????????????????????????????????????????????????????
+```
+
+### Request Flow for Distributed Execution
+
+```
+???????????
+?  USER   ?
+???????????
+     ? 1. Click "Queue Prompt"
+     ?
+????????????????????????????????
+?  ComfyUI Web Interface       ?
+?  (Frontend)                  ?
+????????????????????????????????
+     ? 2. api.queuePrompt() intercepted
+     ?
+????????????????????????????????????????????
+?  Distributed Extension (main.js)         ?
+?                                           ?
+?  A. Pre-flight Check                     ?
+?     ? Check all enabled workers online   ?
+?     ? Filter to active workers only      ?
+?                                           ?
+?  B. Workflow Analysis                    ?
+?     ? Find distributed nodes             ?
+?     ? Find image references              ?
+?     ? Generate unique job IDs            ?
+?                                           ?
+?  C. Job Preparation                      ?
+?     ? Clone workflow for each worker     ?
+?     ? Prune downstream nodes             ?
+?     ? Inject distributed metadata        ?
+?     ? Convert paths for platform         ?
+?                                           ?
+?  D. Image Transfer (if remote)           ?
+?     ? Load images from master            ?
+?     ? Upload to workers                  ?
+????????????????????????????????????????????
+     ? 3. Parallel dispatch
+     ?
+??????????????????????????????      ??????????????????????????????
+?   POST /distributed/       ?      ?   POST /prompt             ?
+?   prepare_job              ?      ?   (to each worker)         ?
+?   (Master)                 ?      ?                            ?
+??????????????????????????????      ??????????????????????????????
+     ? 4. Initialize queues         ? 5. Execute workflow
+     ?                              ?
+????????????????????????????????????????????????????????????????
+?  Master Server (distributed.py)                              ?
+?  ? Creates asyncio.Queue for job results                     ?
+?  ? Initializes worker status tracking                        ?
+?  ? Sets up timeout monitoring                                ?
+????????????????????????????????????????????????????????????????
+     ? 6. Master & workers process independently
+     ?
+????????????????????????????????????????????????????????????????
+?                  PARALLEL PROCESSING                          ?
+?                                                               ?
+?  ???????????????????        ??????????????????????????????? ?
+?  ?  Master Process ?        ?  Worker 1, 2, ..., N        ? ?
+?  ?  ? Own batch    ?        ?  ? Assigned batch/tiles     ? ?
+?  ?  ? Own tiles    ?        ?  ? Send heartbeats          ? ?
+?  ???????????????????        ??????????????????????????????? ?
+?       ?                          ?                          ?
+?       ? 7. Process              ? 7. Process                ?
+?       ?    locally              ?    assigned work          ?
+?       ?                          ?                          ?
+?       ?                          ? 8. POST results to master ?
+?       ?                          ?    /distributed/          ?
+?       ?                          ?    job_complete           ?
+?       ?                          ?    or /submit_tiles       ?
+?       ?                          ?                          ?
+?       ?                          ?                          ?
+?       ?                     ????????????????               ?
+?       ?                     ? asyncio.Queue?               ?
+?       ?                     ? (on master)  ?               ?
+?       ?                     ????????????????               ?
+?       ?                          ?                          ?
+?       ???????????????????????????????????????????????????????
+?                                  ?
+?       9. Master collects results ?
+?          via DistributedCollector?
+?          or UltimateSDUpscale    ?
+?                                  ?
+?       ????????????????????????????????????
+?       ?  ? Merge/blend results          ?
+?       ?  ? Handle worker timeouts       ?
+?       ?  ? Return combined output       ?
+?       ????????????????????????????????????
+?????????????????????????????????????????????
+```
+
+---
+
+## Component Deep Dive
+
+### 1. Web Extension (UI Layer)
+
+**Location**: `web/main.js`, `web/executionUtils.js`, `web/workerUtils.js`
+
+**Responsibilities** (Current - Too Many!):
+- ? Workflow execution interception
+- ? Distributed node detection
+- ? Worker health checking
+- ? Workflow cloning and manipulation
+- ? Job orchestration and dispatch
+- ? Image transfer coordination
+- ? UI rendering and user interaction
+- ? Configuration management interface
+
+**Key Functions**:
+
+```javascript
+// main.js - Setup and lifecycle
+setupInterceptor() {
+    api.queuePrompt = async (number, prompt) => {
+        if (extension.isEnabled) {
+            const hasCollector = findNodesByClass(
+                prompt.output, "DistributedCollector"
+            ).length > 0;
+            
+            if (hasCollector || hasDistUpscale) {
+                // PROBLEM: UI decides to use distributed execution
+                return executeParallelDistributed(extension, prompt);
+            }
+        }
+        return extension.originalQueuePrompt(number, prompt);
+    };
+}
+
+// executionUtils.js - Orchestration logic
+async executeParallelDistributed(extension, promptWrapper) {
+    // 1. Pre-flight checks
+    const activeWorkers = await performPreflightCheck(
+        extension, enabledWorkers
+    );
+    
+    // 2. Prepare jobs for each participant
+    for (const participantId of participants) {
+        const jobApiPrompt = await prepareApiPromptForParticipant(
+            extension, promptWrapper.output, participantId, options
+        );
+        
+        // 3. Prune workflows for workers
+        if (!isMaster) {
+            jobApiPrompt = pruneWorkflowForWorker(
+                extension, jobApiPrompt, allDistributedNodes
+            );
+        }
+    }
+    
+    // 4. Dispatch jobs
+    await executeJobs(extension, jobs);
+}
+
+// workerUtils.js - Workflow manipulation
+pruneWorkflowForWorker(extension, apiPrompt, distributedNodes) {
+    // Remove all downstream nodes after collectors
+    const connectedNodes = findCollectorUpstreamNodes(
+        apiPrompt, distributedIds
+    );
+    
+    // Create new workflow with only required nodes
+    const prunedPrompt = {};
+    for (const nodeId of connectedNodes) {
+        prunedPrompt[nodeId] = JSON.parse(
+            JSON.stringify(apiPrompt[nodeId])
+        );
+    }
+    
+    return prunedPrompt;
+}
+```
+
+### 2. Master Server (Server Layer)
+
+**Location**: `distributed.py`
+
+**Responsibilities**:
+- ? API endpoint hosting
+- ? Worker process management
+- ? Result collection via queues
+- ? Configuration storage
+- ?? Passive role (waits for UI commands)
+
+**Key Components**:
+
+```python
+# Worker Process Management
+class WorkerProcessManager:
+    """Manages local worker ComfyUI processes."""
+    
+    def launch_worker(self, worker_config):
+        # Build command: python main.py --port XXXX
+        cmd = self.build_launch_command(worker_config, comfy_root)
+        
+        # Set environment
+        env['CUDA_VISIBLE_DEVICES'] = str(worker_config['cuda_device'])
+        env['COMFYUI_MASTER_PID'] = str(os.getpid())
+        
+        # Launch with logging
+        process = subprocess.Popen(monitored_cmd, env=env, cwd=cwd,
+                                   stdout=log_handle, 
+                                   stderr=subprocess.STDOUT)
+        
+        # Track process
+        self.processes[worker_id] = {
+            'pid': process.pid,
+            'process': process,
+            'started_at': time.time(),
+            'log_file': log_file
+        }
+
+# Result Collection
+@server.PromptServer.instance.routes.post("/distributed/job_complete")
+async def job_complete_endpoint(request):
+    """Workers send processed images/tiles here."""
+    data = await request.post()
+    multi_job_id = data.get('multi_job_id')
+    
+    # Parse results
+    if batch_size > 0:
+        # Batch of images
+        for i in range(batch_size):
+            img = Image.open(io.BytesIO(img_data)).convert("RGB")
+            tensor = pil_to_tensor(img)
+            tensors.append(tensor)
+    
+    # Put in queue for collector
+    async with prompt_server.distributed_jobs_lock:
+        if multi_job_id in prompt_server.distributed_pending_jobs:
+            await prompt_server.distributed_pending_jobs[multi_job_id].put({
+                'worker_id': worker_id,
+                'tensors': tensors,
+                'is_last': is_last
+            })
+
+# Persistent State
+prompt_server = server.PromptServer.instance
+if not hasattr(prompt_server, 'distributed_pending_jobs'):
+    prompt_server.distributed_pending_jobs = {}
+    prompt_server.distributed_jobs_lock = asyncio.Lock()
+```
+
+### 3. Distributed Nodes (Processing Logic)
+
+**Location**: `distributed.py`, `distributed_upscale.py`
+
+**Collector Node** (`DistributedCollectorNode`):
+
+```python
+class DistributedCollectorNode:
+    """Collects processed images from workers."""
+    
+    def run(self, images, multi_job_id="", is_worker=False, 
+            master_url="", enabled_worker_ids="[]", ...):
+        
+        if is_worker:
+            # Worker: Send results to master
+            await self.send_batch_to_master(
+                images, multi_job_id, master_url, worker_id
+            )
+            return (images,)
+        else:
+            # Master: Collect from workers
+            enabled_workers = json.loads(enabled_worker_ids)
+            
+            # Wait for worker results
+            while len(workers_done) < num_workers:
+                result = await asyncio.wait_for(
+                    q.get(), timeout=timeout
+                )
+                # Store worker images
+                worker_images[worker_id][image_index] = tensor
+                
+                if is_last:
+                    workers_done.add(worker_id)
+            
+            # Combine: master images + worker images
+            combined = torch.cat(cpu_tensors, dim=0)
+            return (combined,)
+```
+
+**Upscaler Node** (`UltimateSDUpscaleDistributed`):
+
+```python
+class UltimateSDUpscaleDistributed:
+    """Tile-based distributed upscaling with multiple modes."""
+    
+    def run(self, upscaled_image, model, positive, negative, vae,
+            seed, steps, cfg, sampler_name, scheduler, denoise,
+            tile_width, tile_height, padding, mask_blur,
+            force_uniform_tiles, tiled_decode,
+            multi_job_id="", is_worker=False, ...):
+        
+        # Determine mode based on batch size and workers
+        mode = self._determine_processing_mode(
+            batch_size, num_workers, dynamic_threshold
+        )
+        
+        if mode == "single_gpu":
+            # No distribution
+            return self.process_single_gpu(...)
+        
+        elif mode == "static":
+            # Pre-assign tiles to workers
+            return self._process_master_static_sync(...)
+        
+        elif mode == "dynamic":
+            # Dynamic work queue
+            return self.process_master_dynamic(...)
+```
+
+**Processing Modes Explained**:
+
+```
+??????????????????????????????????????????????????????????????????
+?                    MODE SELECTION LOGIC                         ?
+?                                                                 ?
+?  if num_workers == 0:                                          ?
+?      return "single_gpu"   # Process everything locally       ?
+?                                                                 ?
+?  elif batch_size < dynamic_threshold:                          ?
+?      return "static"       # Pre-assign tiles                 ?
+?                                                                 ?
+?  else:                                                          ?
+?      return "dynamic"      # Work-stealing queue              ?
+??????????????????????????????????????????????????????????????????
+
+SINGLE GPU MODE:
+???????????????????????????????????????
+?  Master processes all tiles         ?
+?  No worker communication            ?
+?  Sequential tile processing         ?
+???????????????????????????????????????
+
+STATIC MODE (Tile Distribution):
+???????????????????????????????????????
+?  Calculate all tiles                ?
+?  Create tile queue                  ?
+?  Workers pull tile IDs              ?
+?  Process entire batch per tile      ?
+?  Master collects and blends results ?
+???????????????????????????????????????
+    Tile 0: [B0, B1, B2, B3] ? Worker 1
+    Tile 1: [B0, B1, B2, B3] ? Worker 2
+    Tile 2: [B0, B1, B2, B3] ? Master
+    ...
+
+DYNAMIC MODE (Image Distribution):
+???????????????????????????????????????
+?  Create image index queue           ?
+?  Master & workers pull image IDs    ?
+?  Process all tiles for that image   ?
+?  Send full processed image back     ?
+???????????????????????????????????????
+    Image 0 ? Worker 1 ? Process all tiles ? Return
+    Image 1 ? Master ? Process all tiles ? Return
+    Image 2 ? Worker 2 ? Process all tiles ? Return
+    ...
+```
+
+### 4. Job Management System
+
+**Location**: `utils/usdu_management.py`
+
+**Data Structure**:
+
+```python
+# Unified job data structure
+JOB_QUEUE = 'queue'                  # Results queue
+JOB_MODE = 'mode'                    # 'static' or 'dynamic'
+JOB_COMPLETED_TASKS = 'completed_tasks'  # {task_id: result}
+JOB_WORKER_STATUS = 'worker_status'  # {worker_id: last_heartbeat}
+JOB_ASSIGNED_TO_WORKERS = 'assigned_to_workers'  # {worker_id: [tasks]}
+JOB_PENDING_TASKS = 'pending_tasks'  # Queue of unassigned work
+
+# Stored on server instance
+prompt_server.distributed_pending_tile_jobs = {
+    "job_abc123": {
+        "queue": asyncio.Queue(),      # Results arrive here
+        "mode": "static",
+        "completed_tasks": {},          # {0: tile_data, 1: tile_data}
+        "worker_status": {              # Heartbeat tracking
+            "worker_1": 1698765432.0,
+            "worker_2": 1698765433.0
+        },
+        "assigned_to_workers": {        # Task assignment
+            "worker_1": [0, 3, 6],
+            "worker_2": [1, 4, 7]
+        },
+        "pending_tasks": asyncio.Queue([2, 5, 8, ...]),
+        "batch_size": 4,
+        "num_tiles_per_image": 9
+    }
+}
+```
+
+**Timeout Handling**:
+
+```python
+async def _check_and_requeue_timed_out_workers(multi_job_id, total_tasks):
+    """Detect timed-out workers and reassign their tasks."""
+    
+    # Get timeout from config
+    cfg = load_config()
+    hb_timeout = int(cfg.get('settings', {}).get(
+        'worker_timeout_seconds', HEARTBEAT_TIMEOUT
+    ))
+    
+    for worker, last_heartbeat in job_data['worker_status'].items():
+        age = current_time - last_heartbeat
+        
+        if age > hb_timeout:
+            # Check if worker is actually busy (probe /prompt endpoint)
+            busy = await probe_worker_status(worker)
+            
+            if busy:
+                # Grace period: worker is working, refresh heartbeat
+                job_data['worker_status'][worker] = current_time
+                continue
+            
+            # Worker is truly timed out
+            log(f"Worker {worker} timed out")
+            
+            # Requeue assigned tasks
+            for task_id in job_data['assigned_to_workers'][worker]:
+                if task_id not in job_data['completed_tasks']:
+                    await job_data['pending_tasks'].put(task_id)
+                    requeued_count += 1
+            
+            # Remove worker from tracking
+            del job_data['worker_status'][worker]
+```
+
+---
+
+## Communication Patterns
+
+### 1. Job Initialization
+
+```
+UI                          Master                        Worker
+?                             ?                             ?
+???? POST /prepare_job ????????                             ?
+?    {multi_job_id: "xyz"}    ?                             ?
+?                             ?                             ?
+?                             ?  Create asyncio.Queue       ?
+?                             ?  Initialize worker tracking ?
+?                             ?                             ?
+?????? 200 OK ?????????????????                             ?
+```
+
+### 2. Workflow Execution
+
+```
+UI                          Master                        Worker
+?                             ?                             ?
+???? POST /prompt ?????????????                             ?
+?    {master workflow}        ?                             ?
+?                             ?                             ?
+?                             ?  Start processing           ?
+?                             ?                             ?
+???? POST /prompt ???????????????????????????????????????????
+?    {worker workflow}        ?                             ?
+?                             ?                             ?
+?                             ?                             ?  Start processing
+?                             ?                             ?
+?                             ?????? Heartbeat ??????????????
+?                             ?                             ?
+?                             ?                             ?
+?                             ?????? POST /job_complete ?????
+?                             ?      or /submit_tiles       ?
+?                             ?                             ?
+?                             ?  Store in queue             ?
+?                             ?                             ?
+?                             ?  Collector awaits results   ?
+?                             ?                             ?
+????? Processing Done ?????????                             ?
+?     Combined output         ?                             ?
+```
+
+### 3. Dynamic Mode (Work-Stealing)
+
+```
+Worker                      Master
+?                             ?
+???? POST /request_image ??????
+?    {worker_id, job_id}      ?
+?                             ?
+?                             ?  Pop from pending queue
+?                             ?
+????? image_idx: 5 ????????????
+?                             ?
+?  Process image 5            ?
+?  (all tiles for that image) ?
+?                             ?
+???? POST /submit_image ????????
+?    {image_idx: 5, image}    ?
+?                             ?
+?                             ?  Store in results
+?                             ?
+???? POST /request_image ??????
+?                             ?
+????? image_idx: 8 ????????????
+?                             ?
+?  Process image 8            ?
+?     ...                     ?
+```
+
+### 4. Static Mode (Tile Queue)
+
+```
+Worker                      Master
+?                             ?
+???? POST /request_image ??????
+?    {worker_id, job_id}      ?
+?                             ?
+?                             ?  Pop tile_idx from queue
+?                             ?
+????? tile_idx: 3 ?????????????
+?                             ?
+?  Process tile 3 for         ?
+?  entire batch               ?
+?  [B0_T3, B1_T3, B2_T3, ...] ?
+?                             ?
+???? POST /submit_tiles ????????
+?    {tiles: [...]}           ?
+?                             ?
+?                             ?  Store tiles in results
+?                             ?
+???? POST /request_image ??????
+?                             ?
+????? tile_idx: 7 ?????????????
+?     ...                     ?
+```
+
+---
+
+## Processing Modes
+
+### Collector Mode (Batch Distribution)
+
+**Purpose**: Distribute image generation batches across workers with seed offsets.
+
+**Workflow**:
+
+```
+????????????????????????????????????????????????????????????????????
+?                    COLLECTOR MODE FLOW                            ?
+????????????????????????????????????????????????????????????????????
+
+1. USER DEFINES WORKFLOW:
+   ???????????????      ????????????????      ????????????????????
+   ?  KSampler   ???????? Distributed  ????????  SaveImage       ?
+   ?  (batch=5)  ?      ?  Collector   ?      ?                  ?
+   ???????????????      ????????????????      ????????????????????
+         ?
+         ?
+   ???????????????
+   ? Distributed ?
+   ?    Seed     ?
+   ???????????????
+
+2. UI DETECTS COLLECTOR:
+   ? Finds DistributedCollector node
+   ? Reads batch size from upstream (e.g., batch=5)
+   ? Calculates distribution: master + workers
+
+3. DISTRIBUTION (Example: 5 images, 2 workers):
+   
+   Master:  Process images 0
+   Worker1: Process images 1, 3
+   Worker2: Process images 2, 4
+   
+   Each gets workflow with:
+   ? Seed offset (0 for master, 1 for worker1, 2 for worker2)
+   ? Same parameters
+   ? Different multi_job_id metadata
+
+4. EXECUTION:
+   ???????????  ????????????  ????????????
+   ? Master  ?  ? Worker 1 ?  ? Worker 2 ?
+   ? Seed=42 ?  ? Seed=43  ?  ? Seed=44  ?
+   ? Batch=1 ?  ? Batch=2  ?  ? Batch=2  ?
+   ???????????  ????????????  ????????????
+        ?            ?              ?
+        ? Generate   ? Generate     ? Generate
+        ? image 0    ? images 1,3   ? images 2,4
+        ?            ?              ?
+        ?            ?              ?
+   ??????????????????????????????????????
+   ?  Distributed Collector (Master)    ?
+   ?  ? Waits for worker results        ?
+   ?  ? Collects via asyncio.Queue      ?
+   ?  ? Combines in correct order       ?
+   ?  ? Returns: [img0, img1, img2,     ?
+   ?             img3, img4]             ?
+   ??????????????????????????????????????
+
+5. RESULT ORDER:
+   Collector ensures: [Master, Worker1, Worker2, ...]
+   Output order:      [0, 1, 2, 3, 4]
+   (maintains seed sequence)
+```
+
+**Key Code**:
+
+```python
+# In DistributedSeed
+def distribute(self, seed, is_worker=False, worker_id=""):
+    if not is_worker:
+        return (seed,)  # Master uses original seed
+    else:
+        worker_index = int(worker_id.split("_")[1])
+        offset = worker_index + 1
+        new_seed = seed + offset
+        return (new_seed,)
+
+# In DistributedCollectorNode
+async def execute(self, images, multi_job_id="", is_worker=False, 
+                  master_url="", enabled_worker_ids="[]", ...):
+    if is_worker:
+        # Send results to master
+        await self.send_batch_to_master(images, multi_job_id, 
+                                       master_url, worker_id)
+        return (images,)
+    else:
+        # Collect from workers
+        while len(workers_done) < num_workers:
+            result = await q.get()
+            worker_images[worker_id][image_index] = result['tensor']
+            if result['is_last']:
+                workers_done.add(worker_id)
+        
+        # Combine: master, then workers in order
+        ordered_tensors = []
+        for i in range(master_batch_size):
+            ordered_tensors.append(images_on_cpu[i:i+1])
+        for worker_id in sorted(worker_images.keys()):
+            for idx in sorted(worker_images[worker_id].keys()):
+                ordered_tensors.append(worker_images[worker_id][idx])
+        
+        combined = torch.cat(ordered_tensors, dim=0)
+        return (combined,)
+```
+
+### Upscaler Mode (Tile Distribution)
+
+**Purpose**: Distribute high-resolution image tiles for parallel processing.
+
+**Static Mode (Small Batches)**:
+
+```
+????????????????????????????????????????????????????????????????????
+?                    STATIC MODE: TILE QUEUE                        ?
+????????????????????????????????????????????????????????????????????
+
+INPUT: 2048x2048 image, tile_size=512, padding=32
+GRID: 4x4 = 16 tiles
+BATCH: 4 images
+
+STEP 1: CALCULATE TILES
+   Tiles: [(0,0), (512,0), (1024,0), (1536,0),
+           (0,512), (512,512), ...] = 16 positions
+
+STEP 2: CREATE TILE QUEUE
+   Queue: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+   
+   Each tile ID represents processing that tile
+   across the ENTIRE batch
+
+STEP 3: WORKERS PULL TILE IDs
+   ????????????      ???????????????
+   ? Master   ???????? Tile Queue  ?
+   ? Tile 0   ?      ? [1,2,3,...] ?
+   ????????????      ???????????????
+        ?                  ?
+        ?                  ?
+        ?            ????????????
+        ?            ? Worker 1 ?
+        ?            ? Tile 1   ?
+        ?            ????????????
+        ?                 ?
+        ?                 ?
+        ?            ????????????
+        ?            ? Worker 2 ?
+        ?            ? Tile 2   ?
+        ?            ????????????
+
+STEP 4: BATCH PROCESSING PER TILE
+   Worker 1 processes Tile 1:
+   ? Extract tile (512,0, 512x512) from all 4 images
+   ? Add padding ? (512-32, 0-32) to (512+512+32, 0+512+32)
+   ? Process batched tile through SD: [B0_T1, B1_T1, B2_T1, B3_T1]
+   ? Send all 4 processed tiles back to master
+
+STEP 5: MASTER BLENDS TILES
+   For each image in batch:
+   ? Start with upscaled base
+   ? Blend Tile 0 at position (0, 0)
+   ? Blend Tile 1 at position (512, 0)
+   ? ...
+   ? Blend Tile 15 at position (1536, 1536)
+   
+   Result: 4 fully processed 2048x2048 images
+```
+
+**Dynamic Mode (Large Batches)**:
+
+```
+????????????????????????????????????????????????????????????????????
+?                   DYNAMIC MODE: IMAGE QUEUE                       ?
+????????????????????????????????????????????????????????????????????
+
+INPUT: 20 images (batch=20)
+TILES: 16 per image
+WORKERS: 3 (+ master)
+
+STEP 1: CREATE IMAGE QUEUE
+   Queue: [0, 1, 2, 3, 4, 5, ..., 19]
+
+STEP 2: DYNAMIC ASSIGNMENT
+   ??????????      ????????????????
+   ? Master ???????? Image Queue  ?
+   ? Img 0  ?      ? [1,2,3,...]  ?
+   ??????????      ????????????????
+       ?                  ?
+       ?                  ?
+       ?            ?????????????
+       ?            ? Worker 1  ?
+       ?            ? Img 1     ?
+       ?            ?????????????
+       ?                  ?
+       ?                  ?
+       ?            ?????????????
+       ?            ? Worker 2  ?
+       ?            ? Img 2     ?
+       ?            ?????????????
+       ?                  ?
+       ?                  ?
+       ?            ?????????????
+       ?            ? Worker 3  ?
+       ?            ? Img 3     ?
+       ?            ?????????????
+
+STEP 3: FULL IMAGE PROCESSING
+   Worker 1 processes Image 1:
+   ? Extract image 1 from batch
+   ? Process ALL 16 tiles for that image
+   ? Blend tiles into final 2048x2048 result
+   ? Send complete processed image to master
+   
+   Worker 1 requests next:
+   ? Gets Image 4 from queue
+   ? Repeats process
+   ? ...
+
+STEP 4: RESULT COLLECTION
+   Master maintains:
+   completed_images = {
+       0: <master's image 0>,
+       1: <worker 1's image 1>,
+       2: <worker 2's image 2>,
+       3: <worker 3's image 3>,
+       4: <worker 1's image 4>,
+       ...
+   }
+   
+   Final: Combine in order [0, 1, 2, ..., 19]
+
+ADVANTAGES:
+? Load balancing (fast workers process more images)
+? No idle workers (work-stealing)
+? Better for large batches
+? Worker failures only affect assigned image
+
+DISADVANTAGES:
+? More network transfers (full images vs tiles)
+? Less granular distribution
+```
+
+**Mode Selection Logic**:
+
+```
+def _determine_processing_mode(batch_size, num_workers, threshold):
+    """
+    threshold = dynamic_threshold input (default 8)
+    
+    Examples:
+    - batch=1, workers=2  ? static (distribute tiles)
+    - batch=4, workers=2  ? static (distribute tiles)
+    - batch=10, workers=2 ? dynamic (distribute images)
+    - batch=20, workers=4 ? dynamic (distribute images)
+    - batch=5, workers=0  ? single_gpu (no distribution)
+    """
+    if num_workers == 0:
+        return "single_gpu"
+    
+    # Prefer static (tile dist) for USDU even with batch=1
+    if num_tiles_per_image > 1:
+        return "static"
+    
+    # Dynamic for large batches
+    if batch_size >= threshold:
+        return "dynamic"
+    
+    return "static"
+```
+
+---
+
+## Coupling Analysis
+
+### Current Tight Coupling Issues
+
+```
+??????????????????????????????????????????????????????????????????
+?                   COUPLING PROBLEMS                             ?
+??????????????????????????????????????????????????????????????????
+
+1. UI ORCHESTRATES EVERYTHING
+   ?????????????????????????????????????????
+   ?  Browser (main.js)                    ?
+   ?  ? Detects distributed nodes ?       ?
+   ?  ? Decides when to distribute ?      ?
+   ?  ? Prepares worker workflows ?       ?
+   ?  ? Dispatches jobs ?                 ?
+   ?  ? Manages image transfers ?         ?
+   ?????????????????????????????????????????
+   
+   PROBLEM: All intelligence in UI
+   ? Cannot distribute without browser
+   ? API calls cannot trigger distribution
+   ? Scripts cannot use distribution
+   ? Embedded systems cannot distribute
+
+2. WORKFLOW MANIPULATION IN UI
+   ? Workflow cloning: executeParallelDistributed()
+   ? Node pruning: pruneWorkflowForWorker()
+   ? Metadata injection: prepareApiPromptForParticipant()
+   ? Path conversion: convertPathsForPlatform()
+   
+   PROBLEM: ComfyUI workflow graph modified in JavaScript
+   ? Hard to maintain
+   ? Difficult to test
+   ? Cannot reuse logic server-side
+
+3. IMAGE TRANSFER LOGIC IN UI
+   ? findImageReferences() - scan workflow for images
+   ? loadImagesForWorker() - fetch from master
+   ? uploadImagesToWorker() - upload to workers
+   
+   PROBLEM: Browser intermediary for binary data
+   ? Inefficient (master ? browser ? worker)
+   ? Memory overhead
+   ? Cannot optimize transfers
+
+4. CONFIGURATION SYNCHRONIZATION
+   ? Config stored server-side (gpu_config.json)
+   ? UI reads and caches config
+   ? Worker management tied to UI lifecycle
+   
+   PROBLEM: State synchronization issues
+   ? UI refresh loses worker state
+   ? Multiple tabs can conflict
+   ? CLI tools cannot manage workers
+
+5. EXECUTION FLOW INTERCEPTION
+   api.queuePrompt = async (number, prompt) => {
+       if (hasDistributedNodes) {
+           return executeParallelDistributed(...)
+       }
+       return originalQueuePrompt(...)
+   }
+   
+   PROBLEM: Monkey-patching core API
+   ? Fragile (breaks on ComfyUI updates)
+   ? Cannot detect distributed from server
+   ? Non-UI clients cannot use distribution
+```
+
+### Coupling Dependencies
+
+```
+UI Dependencies on Server:
+???????????????????????????
+? UI (main.js)            ?
+?                         ?
+? Depends on:             ?
+? ? /distributed/config   ? ? Good (read-only state)
+? ? /distributed/         ? ? Good (state modification)
+?   launch_worker         ?
+? ? /distributed/         ? ? Good (result collection)
+?   job_complete          ?
+? ? /distributed/         ? ? Good (initialization)
+?   prepare_job           ?
+???????????????????????????
+
+Server Dependencies on UI:
+???????????????????????????
+? Server (distributed.py) ?
+?                         ?
+? Depends on UI for:      ?
+? ? Job dispatch          ? ? Bad (passive role)
+? ? Workflow preparation  ? ? Bad (logic in UI)
+? ? Worker selection      ? ? Bad (UI decides)
+? ? Image transfers       ? ? Bad (UI orchestrates)
+???????????????????????????
+
+Workers Dependencies:
+???????????????????????????
+? Workers (ComfyUI)       ?
+?                         ?
+? Independent!            ? ? Good
+? ? Receive workflows     ?
+? ? Process them          ?
+? ? Return results        ?
+? ? No UI awareness       ?
+???????????????????????????
+```
+
+### Dependency Graph
+
+```
+        ????????????????????????????????
+        ?         USER                 ?
+        ????????????????????????????????
+                       ?
+                       ? clicks "Queue Prompt"
+                       ?
+        ????????????????????????????????
+        ?    ComfyUI Web Interface     ?
+        ????????????????????????????????
+                       ?
+                       ? api.queuePrompt() called
+                       ?
+        ????????????????????????????????????????????
+        ?  Distributed Extension (main.js)         ?
+        ?  ??????????????????????????????????????  ?
+        ?  ?  setupInterceptor()                ?  ?
+        ?  ?  ? Hijacks execution               ?  ?
+        ?  ?  ? Checks for distributed nodes    ?  ?
+        ?  ??????????????????????????????????????  ?
+        ?                  ?                        ?
+        ?                  ?                        ?
+        ?  ??????????????????????????????????????  ?
+        ?  ?  executeParallelDistributed()      ?  ?
+        ?  ?  ? Pre-flight health checks        ?  ?
+        ?  ?  ? Generate job IDs                ?  ?
+        ?  ?  ? Prepare workflows               ?  ?
+        ?  ?  ? Handle images                   ?  ?
+        ?  ?  ? Dispatch jobs                   ?  ?
+        ?  ??????????????????????????????????????  ?
+        ?                  ?                        ?
+        ?                  ? ORCHESTRATION          ?
+        ?                  ? LOGIC HERE ?          ?
+        ?                  ?                        ?
+        ?????????????????????????????????????????????
+                           ?
+                ???????????????????????
+                ?                     ?
+                ?                     ?
+   ???????????????????????   ???????????????????????
+   ?  Master Server      ?   ?  Worker Servers     ?
+   ?  (distributed.py)   ?   ?  (ComfyUI)          ?
+   ?                     ?   ?                     ?
+   ?  PASSIVE ROLE ?    ?   ?  GOOD ?            ?
+   ?  ? Hosts endpoints  ?   ?  ? Process work     ?
+   ?  ? Waits for UI     ?   ?  ? Return results   ?
+   ?  ? Collects results ?   ?                     ?
+   ???????????????????????   ???????????????????????
+
+PROBLEM: Intelligence lives in browser, not server!
+```
+
+---
+
+## Migration Strategy
+
+### Goals
+
+1. **Decouple UI from orchestration logic**
+2. **Move intelligence to server-side**
+3. **Maintain backward compatibility**
+4. **Minimize changes to existing codebase**
+5. **Enable non-UI clients (APIs, CLI, embedded)**
+
+### Approach: ComfyUI Sidecar
+
+The **Sidecar Pattern** adds a parallel server-side orchestration layer that can be enabled/disabled without modifying the core distributed nodes.
+
+```
+????????????????????????????????????????????????????????????????????
+?                      SIDECAR ARCHITECTURE                         ?
+????????????????????????????????????????????????????????????????????
+
+BEFORE (Current):
+??????????                                        ??????????
+?   UI   ???????????orchestrates???????????????  ? Master ?
+?        ?                                        ?        ?
+??????????                                        ??????????
+    ?
+    ????????dispatches???????? Workers
+
+AFTER (Sidecar):
+??????????                     ????????????????  ??????????
+?   UI   ?????queue prompt??????   SIDECAR    ???? Master ?
+?        ?   (normal flow)     ?  Orchestrator?  ? (exec) ?
+??????????                     ????????????????  ??????????
+                                      ?
+                                      ???? Workers
+
+SIDECAR RESPONSIBILITIES:
+??????????????????????????????????????????????????
+?  Distributed Orchestrator (NEW)                ?
+?  ? Workflow analysis                           ?
+?  ? Distributed node detection                  ?
+?  ? Worker selection & health checks            ?
+?  ? Workflow cloning & pruning                  ?
+?  ? Job dispatch                                ?
+?  ? Image transfer management                   ?
+?  ? Result collection coordination              ?
+??????????????????????????????????????????????????
+```
+
+### Implementation Phases
+
+#### Phase 1: Extract Orchestration Logic to Python
+
+**Goal**: Create server-side modules that replicate UI logic.
+
+**New Files**:
+- `utils/workflow_analyzer.py` - Detect distributed nodes
+- `utils/workflow_preparer.py` - Clone and prune workflows
+- `utils/job_orchestrator.py` - Coordinate execution
+- `utils/image_transfer.py` - Handle image uploads
+
+**Example**:
+
+```python
+# utils/workflow_analyzer.py
+class WorkflowAnalyzer:
+    """Analyze ComfyUI workflows for distributed processing."""
+    
+    def find_distributed_nodes(self, workflow: dict) -> List[DistributedNode]:
+        """Find all distributed nodes in workflow."""
+        distributed_classes = [
+            'DistributedCollector',
+            'UltimateSDUpscaleDistributed',
+            'DistributedSeed'
+        ]
+        
+        nodes = []
+        for node_id, node_data in workflow.items():
+            if node_data.get('class_type') in distributed_classes:
+                nodes.append(DistributedNode(
+                    id=node_id,
+                    class_type=node_data['class_type'],
+                    inputs=node_data.get('inputs', {})
+                ))
+        
+        return nodes
+    
+    def should_distribute(self, workflow: dict) -> bool:
+        """Check if workflow should use distribution."""
+        nodes = self.find_distributed_nodes(workflow)
+        return len(nodes) > 0
+    
+    def find_image_references(self, workflow: dict) -> Dict[str, ImageRef]:
+        """Find all image/video file references."""
+        images = {}
+        image_pattern = re.compile(
+            r'\.(png|jpg|jpeg|gif|webp|bmp|mp4|avi|mov|mkv|webm)$', 
+            re.IGNORECASE
+        )
+        
+        for node_id, node in workflow.items():
+            inputs = node.get('inputs', {})
+            for input_name, input_value in inputs.items():
+                if isinstance(input_value, str) and image_pattern.search(input_value):
+                    images[input_value] = ImageRef(
+                        filename=input_value,
+                        node_id=node_id,
+                        input_name=input_name
+                    )
+        
+        return images
+
+# utils/workflow_preparer.py
+class WorkflowPreparer:
+    """Prepare workflows for distributed execution."""
+    
+    def prune_for_worker(self, workflow: dict, 
+                        distributed_nodes: List[DistributedNode]) -> dict:
+        """Remove downstream nodes that workers don't need."""
+        # Find all upstream dependencies
+        connected = self._find_upstream_nodes(workflow, distributed_nodes)
+        
+        # Create pruned workflow
+        pruned = {
+            node_id: copy.deepcopy(node_data)
+            for node_id, node_data in workflow.items()
+            if node_id in connected
+        }
+        
+        return pruned
+    
+    def inject_distributed_metadata(self, workflow: dict, 
+                                    participant_id: str,
+                                    is_worker: bool,
+                                    job_config: JobConfig) -> dict:
+        """Add distributed execution metadata to workflow."""
+        modified = copy.deepcopy(workflow)
+        
+        # Update distributed nodes
+        for node_id, node_data in modified.items():
+            if node_data['class_type'] in DISTRIBUTED_NODE_TYPES:
+                inputs = node_data.setdefault('inputs', {})
+                inputs['multi_job_id'] = job_config.job_id
+                inputs['is_worker'] = is_worker
+                
+                if is_worker:
+                    inputs['master_url'] = job_config.master_url
+                    inputs['worker_id'] = participant_id
+                else:
+                    inputs['enabled_worker_ids'] = json.dumps(
+                        job_config.worker_ids
+                    )
+        
+        return modified
+
+# utils/job_orchestrator.py
+class JobOrchestrator:
+    """Orchestrate distributed job execution."""
+    
+    async def execute_distributed(self, workflow: dict, 
+                                  config: Config) -> ExecutionResult:
+        """Execute workflow with distribution."""
+        # 1. Analyze workflow
+        analyzer = WorkflowAnalyzer()
+        dist_nodes = analyzer.find_distributed_nodes(workflow)
+        image_refs = analyzer.find_image_references(workflow)
+        
+        # 2. Select workers
+        active_workers = await self._check_worker_health(
+            config.enabled_workers
+        )
+        
+        if not active_workers:
+            # Fall back to local execution
+            return await self._execute_local(workflow)
+        
+        # 3. Generate job ID
+        job_id = f"job_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        
+        # 4. Prepare job config
+        job_config = JobConfig(
+            job_id=job_id,
+            master_url=config.master_url,
+            worker_ids=[w.id for w in active_workers]
+        )
+        
+        # 5. Initialize job on master
+        await self.api.prepare_job(job_id)
+        
+        # 6. Prepare workflows for each participant
+        preparer = WorkflowPreparer()
+        jobs = []
+        
+        # Master workflow
+        master_wf = preparer.inject_distributed_metadata(
+            workflow, 'master', is_worker=False, job_config=job_config
+        )
+        jobs.append(MasterJob(workflow=master_wf))
+        
+        # Worker workflows
+        for worker in active_workers:
+            worker_wf = preparer.prune_for_worker(workflow, dist_nodes)
+            worker_wf = preparer.inject_distributed_metadata(
+                worker_wf, worker.id, is_worker=True, job_config=job_config
+            )
+            jobs.append(WorkerJob(
+                worker=worker,
+                workflow=worker_wf,
+                images=image_refs
+            ))
+        
+        # 7. Transfer images to remote workers
+        await self._transfer_images(jobs, image_refs)
+        
+        # 8. Dispatch jobs in parallel
+        results = await asyncio.gather(*[
+            self._dispatch_job(job) for job in jobs
+        ])
+        
+        return results[0]  # Master result
+```
+
+#### Phase 2: Add Server-Side Execution Hook
+
+**Goal**: Intercept prompt execution on server-side instead of UI.
+
+**New Endpoint**:
+
+```python
+# In distributed.py (or new distributed_orchestrator.py)
+
+@server.PromptServer.instance.routes.post("/prompt")
+async def prompt_endpoint_wrapper(request):
+    """
+    Wrapper around ComfyUI's /prompt endpoint.
+    Detects and handles distributed workflows.
+    """
+    try:
+        data = await request.json()
+        prompt = data.get('prompt', {})
+        
+        # Check if this should use distribution
+        config = load_config()
+        if config.get('settings', {}).get('enable_server_side_distribution', False):
+            analyzer = WorkflowAnalyzer()
+            
+            if analyzer.should_distribute(prompt):
+                # Execute with distribution
+                orchestrator = JobOrchestrator()
+                result = await orchestrator.execute_distributed(
+                    prompt, config
+                )
+                
+                return web.json_response({
+                    "prompt_id": result.prompt_id,
+                    "number": result.number,
+                    "distributed": True
+                })
+        
+        # Fall through to original ComfyUI handler
+        return await original_prompt_handler(request)
+        
+    except Exception as e:
+        log(f"Error in distributed execution: {e}")
+        # Fall back to original handler on error
+        return await original_prompt_handler(request)
+```
+
+**Integration**:
+
+```python
+# At module initialization
+original_prompt_handler = None
+
+def setup_server_side_orchestration():
+    """Set up server-side distributed orchestration."""
+    global original_prompt_handler
+    
+    # Find the original /prompt handler
+    for route in server.PromptServer.instance.routes._routes:
+        if route.method == 'POST' and route.resource.canonical == '/prompt':
+            original_prompt_handler = route.handler
+            
+            # Replace with our wrapper
+            route._handler = prompt_endpoint_wrapper
+            log("Server-side distributed orchestration enabled")
+            break
+    
+    if not original_prompt_handler:
+        log("Warning: Could not find original /prompt handler")
+```
+
+#### Phase 3: Gradual UI Migration
+
+**Goal**: Phase out UI orchestration in favor of server-side.
+
+**Configuration Flag**:
+
+```json
+{
+  "settings": {
+    "enable_server_side_distribution": false,
+    "ui_orchestration_mode": "legacy"
+  }
+}
+```
+
+**Modes**:
+- `legacy`: UI handles everything (current behavior)
+- `hybrid`: UI can trigger, server orchestrates
+- `server_only`: Server auto-detects and orchestrates
+
+**UI Changes**:
+
+```javascript
+// main.js - Updated interceptor
+setupInterceptor() {
+    api.queuePrompt = async (number, prompt) => {
+        // Check orchestration mode
+        const config = await this.api.getConfig();
+        const mode = config.settings.ui_orchestration_mode || 'legacy';
+        
+        if (mode === 'server_only') {
+            // Let server handle everything
+            return this.originalQueuePrompt(number, prompt);
+        }
+        
+        if (mode === 'hybrid') {
+            // Server decides, but we can hint
+            const hasDistributed = this.hasDistributedNodes(prompt.output);
+            if (hasDistributed) {
+                // Add hint for server
+                prompt.extra_data = prompt.extra_data || {};
+                prompt.extra_data.distributed_hint = true;
+            }
+            return this.originalQueuePrompt(number, prompt);
+        }
+        
+        // Legacy mode - UI orchestrates
+        if (this.isEnabled && this.hasDistributedNodes(prompt.output)) {
+            return executeParallelDistributed(this, prompt);
+        }
+        
+        return this.originalQueuePrompt(number, prompt);
+    };
+}
+```
+
+#### Phase 4: Cleanup and Optimization
+
+**Goal**: Remove redundant code, optimize server-side execution.
+
+**Cleanup**:
+- Mark UI orchestration functions as deprecated
+- Add server-side caching for workflow analysis
+- Optimize image transfer (direct master ? worker)
+- Add server-side execution metrics
+
+**Performance Improvements**:
+
+```python
+# Cache workflow analysis
+class WorkflowCache:
+    """Cache workflow analysis results."""
+    
+    def __init__(self):
+        self._cache = {}
+        self._cache_ttl = 300  # 5 minutes
+    
+    def get_analysis(self, workflow_hash: str) -> Optional[WorkflowAnalysis]:
+        """Get cached analysis."""
+        if workflow_hash in self._cache:
+            entry = self._cache[workflow_hash]
+            if time.time() - entry['timestamp'] < self._cache_ttl:
+                return entry['analysis']
+            else:
+                del self._cache[workflow_hash]
+        return None
+    
+    def cache_analysis(self, workflow_hash: str, analysis: WorkflowAnalysis):
+        """Cache analysis result."""
+        self._cache[workflow_hash] = {
+            'analysis': analysis,
+            'timestamp': time.time()
+        }
+
+# Direct image transfer
+async def transfer_images_direct(master_url: str, worker_url: str, 
+                                 images: List[ImageRef]):
+    """Transfer images directly from master to worker."""
+    for image in images:
+        # Master loads image
+        async with aiohttp.ClientSession() as session:
+            # Get image data from master
+            async with session.post(
+                f"{master_url}/distributed/load_image",
+                json={'image_path': image.filename}
+            ) as resp:
+                image_data = await resp.json()
+            
+            # Upload directly to worker
+            form_data = aiohttp.FormData()
+            # Convert base64 to blob
+            blob = base64.b64decode(
+                image_data['image_data'].split(',')[1]
+            )
+            form_data.add_field('image', blob, 
+                              filename=image.filename)
+            
+            async with session.post(
+                f"{worker_url}/upload/image",
+                data=form_data
+            ) as resp:
+                if resp.status != 200:
+                    log(f"Failed to upload {image.filename} to worker")
+```
+
+### ComfyUI Sidecar as Separate Service
+
+For **truly minimal changes** to this repository, the sidecar could be a separate service:
+
+```
+????????????????????????????????????????????????????????????????????
+?                   SIDECAR AS SEPARATE SERVICE                     ?
+????????????????????????????????????????????????????????????????????
+
+???????????????         ????????????????????????
+?   ComfyUI   ?         ?  Distributed Sidecar ?
+?   (Master)  ???????????  (Separate Process)  ?
+?   :8188     ?  HTTP   ?  :8189               ?
+???????????????         ????????????????????????
+      ?                           ?
+      ?                           ?
+      ?                           ?????????? Workers
+      ?
+      ???? Normal execution (no changes!)
+
+SIDECAR PROXY MODE:
+1. Sidecar listens on :8189
+2. UI connects to :8189 instead of :8188
+3. Sidecar proxies non-distributed requests ? :8188
+4. Sidecar handles distributed requests:
+   ? Analyzes workflow
+   ? Dispatches to master + workers
+   ? Returns result
+
+BENEFITS:
+? Zero changes to ComfyUI-Distributed repo
+? Easy to enable/disable (just change port)
+? Can be developed independently
+? Can update without affecting main code
+
+SIDECAR API:
+POST /prompt ? Proxy or distribute
+GET  /history ? Proxy
+GET  /queue ? Proxy
+...all other endpoints ? Proxy
+```
+
+**Sidecar Implementation** (pseudo-code):
+
+```python
+# distributed_sidecar.py (NEW REPO)
+from aiohttp import web
+import aiohttp
+
+class DistributedSidecar:
+    def __init__(self, comfyui_url='http://localhost:8188'):
+        self.comfyui_url = comfyui_url
+        self.orchestrator = JobOrchestrator()
+        self.analyzer = WorkflowAnalyzer()
+    
+    async def handle_prompt(self, request):
+        """Handle /prompt - proxy or distribute."""
+        data = await request.json()
+        prompt = data.get('prompt', {})
+        
+        # Check if should distribute
+        if self.analyzer.should_distribute(prompt):
+            log("Distributed workflow detected, orchestrating...")
+            result = await self.orchestrator.execute_distributed(
+                prompt, self.config
+            )
+            return web.json_response({
+                'prompt_id': result.prompt_id,
+                'distributed': True
+            })
+        else:
+            # Proxy to ComfyUI
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{self.comfyui_url}/prompt",
+                    json=data
+                ) as resp:
+                    return web.Response(
+                        body=await resp.read(),
+                        status=resp.status,
+                        headers=resp.headers
+                    )
+    
+    async def proxy_request(self, request):
+        """Proxy all other requests to ComfyUI."""
+        url = f"{self.comfyui_url}{request.path_qs}"
+        async with aiohttp.ClientSession() as session:
+            async with session.request(
+                request.method, url,
+                headers=request.headers,
+                data=await request.read()
+            ) as resp:
+                return web.Response(
+                    body=await resp.read(),
+                    status=resp.status,
+                    headers=resp.headers
+                )
+    
+    def setup_routes(self):
+        app = web.Application()
+        app.router.add_post('/prompt', self.handle_prompt)
+        app.router.add_route('*', '/{tail:.*}', self.proxy_request)
+        return app
+
+# Run sidecar
+if __name__ == '__main__':
+    sidecar = DistributedSidecar()
+    app = sidecar.setup_routes()
+    web.run_app(app, host='0.0.0.0', port=8189)
+```
+
+**Usage**:
+
+```bash
+# Start ComfyUI normally
+python main.py --port 8188
+
+# Start sidecar (separate terminal)
+python distributed_sidecar.py
+
+# Connect UI to sidecar
+# Change ComfyUI URL to http://localhost:8189
+```
+
+---
+
+## Decoupling Roadmap
+
+### Immediate Actions (Low Risk)
+
+1. **Extract utility functions to Python**
+   - Create `utils/workflow_analyzer.py`
+   - Port JavaScript logic: `findNodesByClass`, `hasUpstreamNode`
+   - Add tests
+
+2. **Add server-side workflow analysis endpoint**
+   ```python
+   @server.PromptServer.instance.routes.post("/distributed/analyze_workflow")
+   async def analyze_workflow_endpoint(request):
+       data = await request.json()
+       workflow = data.get('workflow', {})
+       
+       analyzer = WorkflowAnalyzer()
+       analysis = {
+           'should_distribute': analyzer.should_distribute(workflow),
+           'distributed_nodes': analyzer.find_distributed_nodes(workflow),
+           'image_references': analyzer.find_image_references(workflow)
+       }
+       
+       return web.json_response(analysis)
+   ```
+
+3. **Create configuration flag**
+   ```json
+   {
+     "settings": {
+       "orchestration_mode": "ui",  // "ui", "server", or "auto"
+       "enable_server_side_distribution": false
+     }
+   }
+   ```
+
+### Short-Term (1-2 Months)
+
+1. **Implement server-side orchestrator**
+   - Create `utils/job_orchestrator.py`
+   - Port core orchestration logic
+   - Add comprehensive logging
+
+2. **Add server-side execution hook**
+   - Wrap `/prompt` endpoint
+   - Add auto-detection logic
+   - Maintain backward compatibility
+
+3. **Create hybrid mode**
+   - UI can trigger server-side orchestration
+   - Server handles all distribution logic
+   - UI only displays results
+
+4. **Add telemetry and monitoring**
+   ```python
+   class DistributedMetrics:
+       def __init__(self):
+           self.jobs_executed = 0
+           self.jobs_failed = 0
+           self.avg_execution_time = 0.0
+           self.worker_utilization = {}
+       
+       def record_job(self, job_id, execution_time, success):
+           # Record metrics
+           pass
+   ```
+
+### Long-Term (3-6 Months)
+
+1. **Develop sidecar service**
+   - Separate repository: `ComfyUI-Distributed-Sidecar`
+   - Proxy + orchestration in one
+   - Independent versioning
+
+2. **Deprecate UI orchestration**
+   - Mark UI functions as deprecated
+   - Add migration guide
+   - Keep for backward compatibility (1-2 versions)
+
+3. **Enable API clients**
+   ```python
+   # Example: Python API client
+   import requests
+   
+   def generate_distributed(workflow, workers):
+       response = requests.post('http://localhost:8188/prompt', json={
+           'prompt': workflow,
+           'distributed': {
+               'enabled': True,
+               'workers': workers
+           }
+       })
+       return response.json()
+   ```
+
+4. **Add CLI tool**
+   ```bash
+   # Command-line distributed execution
+   comfyui-distributed execute workflow.json \
+       --workers worker1,worker2 \
+       --output output_dir/
+   ```
+
+### Success Criteria
+
+? **Decoupling achieved when**:
+- [ ] Server can execute distributed workflows without UI
+- [ ] API clients can trigger distributed execution
+- [ ] CLI tools can use distribution
+- [ ] UI is optional (only for visualization/control)
+- [ ] Workflow analysis happens server-side
+- [ ] Image transfers don't go through browser
+- [ ] Zero UI-specific code in core orchestration logic
+
+? **Backward compatibility maintained when**:
+- [ ] Existing workflows work unchanged
+- [ ] UI continues to function with legacy mode
+- [ ] Configuration migration is automatic
+- [ ] Old API endpoints still work
+
+? **Performance improved when**:
+- [ ] Direct master ? worker image transfers
+- [ ] Reduced network hops
+- [ ] Faster job dispatch (no browser intermediary)
+- [ ] Better error handling and retry logic
+
+---
+
+## Summary
+
+### Current State
+- Distributed processing **tightly coupled with UI**
+- All orchestration logic in **browser JavaScript**
+- Server is **passive**, only hosts endpoints
+- Cannot use distribution without UI
+
+### Desired State  
+- Distributed processing **server-side first**
+- UI is **optional** (only for control/visualization)
+- API and CLI clients can use distribution
+- Sidecar service handles orchestration
+
+### Migration Path
+1. ? Extract logic to Python utilities
+2. ? Add server-side orchestration
+3. ? Create hybrid mode (UI triggers, server handles)
+4. ? Deploy sidecar service (optional)
+5. ? Deprecate UI orchestration
+6. ? Enable API/CLI clients
+
+### Key Insight
+The **Sidecar Pattern** allows us to decouple without major refactoring:
+- Minimal changes to existing repository
+- Can be developed in parallel
+- Easy rollback if issues arise
+- Clear separation of concerns
+
+**Next Steps**: 
+- Review this architecture document
+- Prioritize Phase 1 tasks
+- Create `utils/workflow_analyzer.py`
+- Set up development branch for server-side logic
